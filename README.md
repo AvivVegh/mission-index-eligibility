@@ -4,11 +4,12 @@ A NestJS application for processing mortgage updates and calculating mission sco
 
 ## Features
 
-- Mortgage management with version control and in-memory storage
+- Mortgage management with strict version control and in-memory storage
 - Integration with Fannie Mae scoring API
 - Queue-based processing service for asynchronous operations
-- Automatic mission score calculation on mortgage updates
+- Automatic mission score calculation on mortgage creation and updates
 - Request validation using class-validator
+- Event-driven architecture supporting `mortgage-created` and `mortgage-updated` events
 
 ## Installation
 
@@ -80,12 +81,18 @@ src/
 │   └── mortgage.module.ts
 ├── queue/                # Queue processing module
 │   ├── dto/              # Queue-related DTOs
+│   │   ├── fannie-mae-request.dto.ts
+│   │   ├── fannie-mae-response.dto.ts
+│   │   ├── get-score-request.dto.ts
+│   │   └── score-result.dto.ts
 │   ├── queue.service.ts  # Queue processor (mock implementation)
 │   └── queue.module.ts
 └── scoring/              # Scoring service module
     ├── dto/              # Fannie Mae API DTOs
     │   ├── fannie-mae-request.dto.ts
-    │   └── fannie-mae-response.dto.ts
+    │   ├── fannie-mae-response.dto.ts
+    │   ├── get-score-request.dto.ts
+    │   └── score-result.dto.ts
     ├── score.service.ts
     └── score.module.ts
 ```
@@ -96,53 +103,109 @@ The application uses a **queue-based architecture** for processing mortgage upda
 
 ### Queues
 
-The application processes messages from two queues:
+The application processes messages from a single queue: **`mortgage-updates`**
 
-1. **`mortgage-updated`** - Processes mortgage update events
+This queue handles two types of events:
+
+1. **`mortgage-created`** - Processes new mortgage creation events
+   - Creates new mortgages with initial version (must be version 1)
+   - Triggers mission score calculation if all required fields are present
+
+2. **`mortgage-updated`** - Processes mortgage update events
+   - Updates existing mortgages with version control (incremental versioning)
    - Triggers mission score calculation when a mortgage is updated
    - Validates that required mortgage fields are present before scoring
    - Updates the mortgage with the calculated mission score
 
-2. **`mortgage-created`** - Processes new mortgage creation events
-   - Creates new mortgages with initial version
-
 ### Queue Message Format
 
-**Mortgage Update Request:**
+All messages follow the same structure with different `eventName` values:
 
 ```json
 {
   "mortgageId": "string",
   "mortgageVersion": 1,
-  "eventName": "MORTGAGE_UPDATED"
+  "eventName": "mortgage-created",
+  "mortgage": {
+    "addressLineText": "string",
+    "addressPostalCode": "string",
+    "addressCityName": "string",
+    "addressStateCode": "string",
+    "loanProgramIdentifier": "string",
+    "mortgageType": "Conventional",
+    "monthlyIncomeAmount": "string",
+    "yearlyIncomeAmount": "string"
+  }
 }
 ```
 
-**Mortgage Creation:**
+**Example for `mortgage-updated` event:**
 
 ```json
 {
   "mortgageId": "string",
-  "mortgageVersion": 1,
-  "addressLineText": "string",
-  "addressPostalCode": "string",
-  "addressCityName": "string",
-  "addressStateCode": "string",
-  "loanProgramIdentifier": "string",
-  "mortgageType": "CONVENTIONAL",
-  "monthlyIncomeAmount": "string"
+  "mortgageVersion": 2,
+  "eventName": "mortgage-updated",
+  "mortgage": {
+    "addressLineText": "string",
+    "addressPostalCode": "string",
+    "addressCityName": "string",
+    "addressStateCode": "string",
+    "loanProgramIdentifier": "string",
+    "mortgageType": "Conventional",
+    "monthlyIncomeAmount": "string"
+  }
 }
 ```
+
+**Note:**
+
+- For `mortgage-created` events, `mortgageVersion` must be `1`
+- For `mortgage-updated` events, `mortgageVersion` must be the next sequential version
+- `mortgageId` and `mortgageVersion` are optional in the message but required for processing
+- The `mortgage` object contains the mortgage data fields (all optional)
+- Mission score calculation requires: `addressLineText`, `addressPostalCode`, `addressCityName`, `addressStateCode`, `loanProgramIdentifier`, `mortgageType`, and `monthlyIncomeAmount`
 
 ### Data Storage
 
 The application uses **in-memory storage** (Map-based) for mortgages:
 
 - All mortgage data is stored in memory during runtime
-- Version history is maintained for each mortgage
+- Version control is enforced - each update must increment the version sequentially
+- New mortgages must start at version 1
 - Data is lost when the application restarts
 
-**Note:** The queue service is currently a mock implementation. In a production environment, you would integrate with a real message queue system (e.g., RabbitMQ, AWS SQS, Redis Queue).
+### Version Control
+
+The application enforces strict version control:
+
+- New mortgages must be created with `mortgageVersion: 1`
+- Updates must increment the version sequentially (e.g., 1 → 2 → 3)
+- Version mismatches result in `BadRequestException`
+- The current version is stored with each mortgage
+
+### Mission Score Calculation
+
+Mission scores are automatically calculated when:
+
+1. A mortgage is created or updated via queue message
+2. All required fields are present:
+   - `addressLineText`
+   - `addressPostalCode`
+   - `addressCityName`
+   - `addressStateCode`
+   - `loanProgramIdentifier`
+   - `mortgageType` (must be a valid enum value)
+   - `monthlyIncomeAmount`
+
+The calculated mission score is stored in the mortgage object with:
+
+- `score`: The mission score value
+- `status`: The status from Fannie Mae API
+- `referenceIdentifier`: The mortgage ID used as reference
+- `retrievedAt`: ISO timestamp of when the score was retrieved
+
+**Note:** The queue service is currently a mock implementation. In a production environment, you would integrate with a real message queue system (e.g., RabbitMQ, AWS SQS, Redis Queue). The mock implementation polls the queue every second but returns `null` (empty queue) by default.
 
 ## Learn More
 
